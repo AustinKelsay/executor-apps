@@ -1,0 +1,12 @@
+{
+  "name": "lnd-readonly",
+  "description": "Strictly read-only LND node balances and channel liquidity via readonly.macaroon",
+  "private": true,
+  "type": "module",
+  "executor": {
+    "title": "LND Read-Only"
+  },
+  "dependencies": {
+    "apps": "0.0.1-beta.140"
+  }
+}

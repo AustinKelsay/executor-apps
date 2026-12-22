@@ -1,0 +1,12 @@
+{
+  "name": "bitcoin-watch",
+  "description": "Strictly read-only Bitcoin Core watch-only wallet balances and UTXOs",
+  "private": true,
+  "type": "module",
+  "executor": {
+    "title": "Bitcoin Core Watch-Only"
+  },
+  "dependencies": {
+    "apps": "0.0.1-beta.140"
+  }
+}
