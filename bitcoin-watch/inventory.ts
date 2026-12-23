@@ -26,11 +26,28 @@ export interface BitcoinUtxo {
   readonly label?: string | null;
 }
 
+export interface ScanTxOutSetUnspent {
+  readonly txid?: string | null;
+  readonly vout?: number | null;
+  readonly amount?: number | null;
+  readonly height?: number | null;
+}
+
+export interface ScanTxOutSetResult {
+  readonly success?: boolean | null;
+  readonly height?: number | null;
+  readonly total_amount?: number | null;
+  readonly unspents?: readonly ScanTxOutSetUnspent[] | null;
+}
+
+export type ScanDescriptorObject = string | { readonly desc: string; readonly range: readonly [number, number] };
+
 export type BitcoinRpc = <T>(method: string, params?: readonly unknown[]) => Promise<T>;
 
 export interface BitcoinWalletCaller {
   readonly label?: string;
-  readonly wallet: string;
+  readonly wallet?: string;
+  readonly descriptor?: string;
   readonly rpc: BitcoinRpc;
 }
 
@@ -40,6 +57,7 @@ export interface BitcoinWatchOptions {
 
 const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
 const SATS_PER_BTC = 100_000_000n;
+const PRIVATE_KEY_RE = /\b[xyzuvtYZUVT]prv[1-9A-HJ-NP-Za-km-z]{20,}\b|\b[5KLc][1-9A-HJ-NP-Za-km-z]{50,51}\b/;
 
 function isRetryableError(err: unknown): boolean {
   const status =
@@ -84,6 +102,48 @@ export function formatBtcFromSats(sats: bigint): string {
   return `${neg ? "-" : ""}${whole.toString()}.${frac} BTC`;
 }
 
+export function expandScanDescriptors(raw: string, maxRange = 1000): ScanDescriptorObject[] {
+  const text = raw.trim();
+  if (!text) {
+    throw new Error("Watch-only descriptor input is empty");
+  }
+  if (PRIVATE_KEY_RE.test(text)) {
+    throw new Error("Refusing private key material: only watch-only public descriptors or addresses are permitted");
+  }
+
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const out: ScanDescriptorObject[] = [];
+  for (const line of lines) {
+    // Strip trailing checksum (#xxxxxxxx) if expanding multipath <a;b> since checksum changes per branch
+    const multipath = line.match(/<(\d+;\d+)>/);
+    const expanded: string[] = [];
+    if (multipath) {
+      const noChecksum = line.replace(/#[0-9a-zA-Z]{8}$/, "");
+      const [first, second] = multipath[1].split(";");
+      expanded.push(noChecksum.replace(multipath[0], first));
+      expanded.push(noChecksum.replace(multipath[0], second));
+    } else {
+      expanded.push(line);
+    }
+
+    for (const desc of expanded) {
+      if (desc.includes("/*")) {
+        out.push({ desc, range: [0, maxRange] });
+      } else {
+        out.push(desc);
+      }
+    }
+  }
+  if (out.length === 0) {
+    throw new Error("No valid watch-only descriptors found");
+  }
+  return out;
+}
+
 async function assertWatchOnly(
   rpc: BitcoinRpc,
   sleep: (ms: number) => Promise<void>,
@@ -106,6 +166,44 @@ export async function walletsInventory(
   const wallets = [];
 
   for (const caller of callers) {
+    if (caller.descriptor) {
+      const scanObjects = expandScanDescriptors(caller.descriptor);
+      const chainInfo = await withRetry(
+        () => caller.rpc<BitcoinBlockchainInfo>("getblockchaininfo", []),
+        sleep,
+      );
+      const scan = await withRetry(
+        () => caller.rpc<ScanTxOutSetResult>("scantxoutset", ["start", scanObjects]),
+        sleep,
+      );
+      if (!scan || scan.success !== true || !Array.isArray(scan.unspents)) {
+        throw new Error("Bitcoin Core scantxoutset did not succeed");
+      }
+      const label = (caller.label ?? "").trim() || "Cold Storage";
+      const chain = (chainInfo?.chain ?? "main").trim() || "main";
+      const blockHeight = String(scan.height ?? chainInfo?.blocks ?? 0);
+      const confirmedSats = btcToSats(scan.total_amount);
+      const balanceBtc = formatBtcFromSats(confirmedSats);
+      const balanceSats = formatSats(confirmedSats);
+      const utxos = String(scan.unspents.length);
+
+      wallets.push({
+        id: `${label}:descriptor`,
+        label,
+        wallet: "descriptor",
+        chain,
+        blockHeight,
+        balanceBtc,
+        balanceSats,
+        confirmedBtc: balanceBtc,
+        unconfirmedBtc: "0.00000000 BTC",
+        utxos,
+        descriptors: "true",
+        summary: `${label} (descriptor) • Balance: ${balanceBtc} (${balanceSats}) • ${utxos} UTXOs • ${chain} @ ${blockHeight}`,
+      });
+      continue;
+    }
+
     const info = await assertWatchOnly(caller.rpc, sleep);
     const balances = await withRetry(() => caller.rpc<BitcoinBalances>("getbalances", []), sleep);
     const chainInfo = await withRetry(
@@ -117,7 +215,7 @@ export async function walletsInventory(
       throw new Error("Malformed Bitcoin Core listunspent response");
     }
 
-    const walletName = (info.walletname ?? caller.wallet).trim() || caller.wallet;
+    const walletName = (info.walletname ?? caller.wallet ?? "").trim() || "watch";
     const label = (caller.label ?? "").trim() || walletName;
     const chain = (chainInfo?.chain ?? "main").trim() || "main";
     const blockHeight = String(chainInfo?.blocks ?? 0);
@@ -163,12 +261,49 @@ export async function utxosInventory(
   const utxos = [];
 
   for (const caller of callers) {
+    if (caller.descriptor) {
+      const scanObjects = expandScanDescriptors(caller.descriptor);
+      const scan = await withRetry(
+        () => caller.rpc<ScanTxOutSetResult>("scantxoutset", ["start", scanObjects]),
+        sleep,
+      );
+      if (!scan || scan.success !== true || !Array.isArray(scan.unspents)) {
+        throw new Error("Bitcoin Core scantxoutset did not succeed");
+      }
+      const tipHeight = typeof scan.height === "number" ? scan.height : 0;
+      const walletLabel = (caller.label ?? "").trim() || "Cold Storage";
+      for (const u of scan.unspents) {
+        if (!u?.txid || typeof u.txid !== "string" || typeof u.vout !== "number") {
+          throw new Error("Malformed Bitcoin Core scantxoutset UTXO entry");
+        }
+        const sats = btcToSats(u.amount);
+        const amountBtc = formatBtcFromSats(sats);
+        const amountSats = formatSats(sats);
+        const confs =
+          typeof u.height === "number" && tipHeight >= u.height ? tipHeight - u.height + 1 : 0;
+        const confirmations = String(confs);
+        const outpoint = `${u.txid}:${u.vout}`;
+        utxos.push({
+          id: outpoint,
+          wallet: walletLabel,
+          txid: u.txid,
+          vout: String(u.vout),
+          amountBtc,
+          amountSats,
+          confirmations,
+          label: "",
+          summary: `${walletLabel} • ${amountBtc} (${amountSats}) • ${confirmations} confs • ${outpoint}`,
+        });
+      }
+      continue;
+    }
+
     await assertWatchOnly(caller.rpc, sleep);
     const unspent = await withRetry(() => caller.rpc<BitcoinUtxo[]>("listunspent", [0]), sleep);
     if (!Array.isArray(unspent)) {
       throw new Error("Malformed Bitcoin Core listunspent response");
     }
-    const walletLabel = (caller.label ?? "").trim() || caller.wallet;
+    const walletLabel = (caller.label ?? "").trim() || caller.wallet || "watch";
 
     for (const u of unspent) {
       if (!u?.txid || typeof u.txid !== "string" || typeof u.vout !== "number") {

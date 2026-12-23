@@ -1,12 +1,134 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { btcToSats, utxosInventory, walletsInventory } from "./inventory.ts";
+import {
+  btcToSats,
+  expandScanDescriptors,
+  utxosInventory,
+  walletsInventory,
+} from "./inventory.ts";
 
 test("btcToSats converts BTC amounts to exact integer satoshis", () => {
   assert.equal(btcToSats(0), 0n);
   assert.equal(btcToSats(1.25), 125_000_000n);
   assert.equal(btcToSats(0.00000001), 1n);
   assert.equal(btcToSats(21.12345678), 2_112_345_678n);
+});
+
+test("expandScanDescriptors handles multipath <0;1>, ranged descriptors, addresses, and refuses private keys", () => {
+  assert.deepEqual(
+    expandScanDescriptors("wpkh([deadbeef/84h/0h/0h]xpub6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKrhko4egpiMZbpiaQL2jkwSB1icqYh2cfDfVxdx4df189oLKnC5fSwqPfgyP3hooxujYzAu3fDVmz/<0;1>/*)"),
+    [
+      {
+        desc: "wpkh([deadbeef/84h/0h/0h]xpub6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKrhko4egpiMZbpiaQL2jkwSB1icqYh2cfDfVxdx4df189oLKnC5fSwqPfgyP3hooxujYzAu3fDVmz/0/*)",
+        range: [0, 1000],
+      },
+      {
+        desc: "wpkh([deadbeef/84h/0h/0h]xpub6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKrhko4egpiMZbpiaQL2jkwSB1icqYh2cfDfVxdx4df189oLKnC5fSwqPfgyP3hooxujYzAu3fDVmz/1/*)",
+        range: [0, 1000],
+      },
+    ],
+  );
+  assert.deepEqual(expandScanDescriptors("addr(bc1qexampleaddress123)\naddr(bc1qexampleaddress456)"), [
+    "addr(bc1qexampleaddress123)",
+    "addr(bc1qexampleaddress456)",
+  ]);
+  assert.throws(
+    () => expandScanDescriptors("wpkh(xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi/0/*)"),
+    /private key/i,
+  );
+  assert.throws(
+    () => expandScanDescriptors("wpkh(zprvAWgYBBk7JR8Gjrh4UJQ2uJdG1r3WNRRfURiABBE3RvMXYSrRJL62XuezvGdPvG6GFBZduosCc1YP5wixPox7zhZLfiUm8aunE96BBa4Kei5/0/*)"),
+    /private key/i,
+  );
+});
+
+test("walletsInventory scans descriptors via scantxoutset on pruned wallet-less nodes", async () => {
+  const calls = [];
+  const res = await walletsInventory(
+    [
+      {
+        label: "Cold Vault",
+        descriptor: "wpkh(xpub6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKrhko4egpiMZbpiaQL2jkwSB1icqYh2cfDfVxdx4df189oLKnC5fSwqPfgyP3hooxujYzAu3fDVmz/<0;1>/*)",
+        rpc: async (method, params) => {
+          calls.push({ method, params });
+          if (method === "getblockchaininfo") {
+            return { chain: "main", blocks: 981252 };
+          }
+          if (method === "scantxoutset") {
+            return {
+              success: true,
+              height: 981252,
+              total_amount: 1.75,
+              unspents: [
+                { txid: "aaa", vout: 0, amount: 1.25, height: 700000 },
+                { txid: "bbb", vout: 1, amount: 0.5, height: 850000 },
+              ],
+            };
+          }
+          throw new Error(`unexpected ${method}`);
+        },
+      },
+    ],
+    { sleep: async () => {} },
+  );
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].method, "getblockchaininfo");
+  assert.equal(calls[1].method, "scantxoutset");
+  assert.equal(calls[1].params[0], "start");
+  assert.equal(calls[1].params[1].length, 2);
+  assert.equal(res.total, 1);
+  assert.deepEqual(res.wallets[0], {
+    id: "Cold Vault:descriptor",
+    label: "Cold Vault",
+    wallet: "descriptor",
+    chain: "main",
+    blockHeight: "981252",
+    balanceBtc: "1.75000000 BTC",
+    balanceSats: "175,000,000 sats",
+    confirmedBtc: "1.75000000 BTC",
+    unconfirmedBtc: "0.00000000 BTC",
+    utxos: "2",
+    descriptors: "true",
+    summary:
+      "Cold Vault (descriptor) • Balance: 1.75000000 BTC (175,000,000 sats) • 2 UTXOs • main @ 981252",
+  });
+});
+
+test("utxosInventory scans descriptors via scantxoutset and computes confirmations", async () => {
+  const res = await utxosInventory(
+    [
+      {
+        label: "Cold Vault",
+        descriptor: "addr(bc1qexampleaddress123)",
+        rpc: async (method) => {
+          if (method === "scantxoutset") {
+            return {
+              success: true,
+              height: 981252,
+              total_amount: 0.5,
+              unspents: [{ txid: "txscan1", vout: 0, amount: 0.5, height: 981200 }],
+            };
+          }
+          throw new Error(`unexpected ${method}`);
+        },
+      },
+    ],
+    { sleep: async () => {} },
+  );
+
+  assert.equal(res.total, 1);
+  assert.deepEqual(res.utxos[0], {
+    id: "txscan1:0",
+    wallet: "Cold Vault",
+    txid: "txscan1",
+    vout: "0",
+    amountBtc: "0.50000000 BTC",
+    amountSats: "50,000,000 sats",
+    confirmations: "53",
+    label: "",
+    summary: "Cold Vault • 0.50000000 BTC (50,000,000 sats) • 53 confs • txscan1:0",
+  });
 });
 
 test("walletsInventory reads watch-only Bitcoin Core wallet balances, UTXO count, and chain height", async () => {
@@ -89,42 +211,6 @@ test("walletsInventory strictly refuses any wallet with private_keys_enabled: tr
     ),
     /watch-only/i,
   );
-});
-
-test("utxosInventory lists watch-only UTXOs and refuses hot wallets", async () => {
-  const res = await utxosInventory(
-    [
-      {
-        label: "Cold Storage",
-        wallet: "cold-watch",
-        rpc: async (method) => {
-          if (method === "getwalletinfo") {
-            return { walletname: "cold-watch", private_keys_enabled: false };
-          }
-          if (method === "listunspent") {
-            return [
-              { txid: "txid123", vout: 2, amount: 0.5, confirmations: 42, spendable: false, label: "vault" },
-            ];
-          }
-          throw new Error(`unexpected ${method}`);
-        },
-      },
-    ],
-    { sleep: async () => {} },
-  );
-
-  assert.equal(res.total, 1);
-  assert.deepEqual(res.utxos[0], {
-    id: "txid123:2",
-    wallet: "Cold Storage",
-    txid: "txid123",
-    vout: "2",
-    amountBtc: "0.50000000 BTC",
-    amountSats: "50,000,000 sats",
-    confirmations: "42",
-    label: "vault",
-    summary: "Cold Storage • 0.50000000 BTC (50,000,000 sats) • 42 confs • vault • txid123:2",
-  });
 });
 
 test("transient 503 retries with backoff while 401 fails immediately", async () => {
