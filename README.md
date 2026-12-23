@@ -12,6 +12,8 @@ Keeping these apps in their own repository keeps **Executor** (account authentic
 | [`gmail/`](gmail/) | `gmail-indexed` | Google OAuth (Gmail) | Stock read tools + `inventory`, `messageIds`, `message` | Stock Gmail tools (`send`, `draft`, `reply`, labels) |
 | [`linear/`](linear/) | `linear` | Linear Personal API Key | `issues`, `teams` | `createIssue`, `addComment` |
 | [`plaid/`](plaid/) | `plaid-readonly` | Plaid `clientId`, `secret`, `accessToken` | `accounts`, `transactions` | None (strictly read-only) |
+| [`lnd/`](lnd/) | `lnd-readonly` | LND REST URL + `readonly.macaroon` (hex) | `nodes`, `channels` | None (strictly read-only) |
+| [`bitcoin-watch/`](bitcoin-watch/) | `bitcoin-watch` | Bitcoin Core RPC (watch-only wallet only) | `wallets`, `utxos` | None (strictly read-only; refuses hot wallets) |
 
 ## Quick start
 
@@ -23,6 +25,12 @@ executor apps deploy --app "$LINEAR_APP_ID" --files linear --message "Deploy Lin
 
 executor apps create --name plaid-readonly --files plaid
 executor apps deploy --app "$PLAID_APP_ID" --files plaid --message "Deploy read-only Plaid app"
+
+executor apps create --name lnd-readonly --files lnd
+executor apps deploy --app "$LND_APP_ID" --files lnd --message "Deploy read-only LND app"
+
+executor apps create --name bitcoin-watch --files bitcoin-watch
+executor apps deploy --app "$BTC_APP_ID" --files bitcoin-watch --message "Deploy watch-only Bitcoin Core app"
 ```
 
 ### Google Drive and Gmail (overlays on community apps)
@@ -31,8 +39,8 @@ executor apps deploy --app "$PLAID_APP_ID" --files plaid --message "Deploy read-
 
 ## Tests
 
-All 20 synthetic unit tests run offline with zero credentials or network access:
+All 29 synthetic unit tests run offline with zero credentials or network access:
 
 ```bash
-node --test drive/inventory.test.mjs gmail/inventory.test.mjs linear/inventory.test.mjs plaid/inventory.test.mjs
+node --test drive/inventory.test.mjs gmail/inventory.test.mjs linear/inventory.test.mjs plaid/inventory.test.mjs lnd/inventory.test.mjs bitcoin-watch/inventory.test.mjs
 ```

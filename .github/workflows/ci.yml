@@ -15,4 +15,4 @@ jobs:
         with:
           node-version: "24"
       - name: Run Executor app unit tests
-        run: node --test drive/inventory.test.mjs gmail/inventory.test.mjs linear/inventory.test.mjs plaid/inventory.test.mjs
+        run: node --test drive/inventory.test.mjs gmail/inventory.test.mjs linear/inventory.test.mjs plaid/inventory.test.mjs lnd/inventory.test.mjs bitcoin-watch/inventory.test.mjs
