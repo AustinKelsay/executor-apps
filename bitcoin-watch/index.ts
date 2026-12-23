@@ -1,6 +1,7 @@
 import {
   defineApp,
   defineProvider,
+  number,
   object,
   plain,
   query,
@@ -47,7 +48,10 @@ function parseTarget(raw: string): { mode: "wallet"; wallet: string } | { mode: 
 function normalizeEndpoint(rpcUrl: string, wallet?: string): string {
   const url = new URL(rpcUrl.trim());
   const isLoopback =
-    url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1";
+    url.hostname === "127.0.0.1" ||
+    url.hostname === "localhost" ||
+    url.hostname === "::1" ||
+    url.hostname === "[::1]";
   if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback)) {
     throw new Error("Bitcoin rpcUrl must use https:// (or http:// only for localhost)");
   }
@@ -82,14 +86,16 @@ function makeBitcoinRpc(
     } catch {
       parsed = {};
     }
+    if (parsed.error) {
+      throw Object.assign(
+        new Error(`Bitcoin RPC error ${parsed.error.code ?? ""}: ${parsed.error.message ?? "unknown"}`),
+        { status: response.status, rpcCode: parsed.error.code },
+      );
+    }
     if (!response.ok) {
-      const msg = parsed.error?.message ? `: ${parsed.error.message}` : "";
-      throw Object.assign(new Error(`Bitcoin RPC HTTP ${response.status}${msg}`), {
+      throw Object.assign(new Error(`Bitcoin RPC HTTP ${response.status}`), {
         status: response.status,
       });
-    }
-    if (parsed.error) {
-      throw new Error(`Bitcoin RPC error ${parsed.error.code ?? ""}: ${parsed.error.message ?? "unknown"}`);
     }
     return parsed.result as T;
   };
@@ -189,9 +195,10 @@ export default defineApp(
           "Read-only balances, UTXO counts, and chain height for linked Bitcoin Core watch-only descriptors or wallets.",
         input: object({
           wallet: string().optional(),
+          maxRange: number().optional(),
         }),
       },
-      async (ctx, input) => walletsInventory(toCallers(ctx, input.wallet)),
+      async (ctx, input) => walletsInventory(toCallers(ctx, input.wallet), { maxRange: input.maxRange }),
     );
 
     const utxos = query(
@@ -200,9 +207,10 @@ export default defineApp(
           "Read-only list of unspent outputs (UTXOs) for linked Bitcoin Core watch-only descriptors or wallets.",
         input: object({
           wallet: string().optional(),
+          maxRange: number().optional(),
         }),
       },
-      async (ctx, input) => utxosInventory(toCallers(ctx, input.wallet)),
+      async (ctx, input) => utxosInventory(toCallers(ctx, input.wallet), { maxRange: input.maxRange }),
     );
 
     const tools = router(

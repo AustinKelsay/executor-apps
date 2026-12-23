@@ -1,11 +1,56 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  assertReadOnlyMacaroon,
   channelsInventory,
   formatBtcFromSats,
   formatSats,
   nodesInventory,
 } from "./inventory.ts";
+
+function buildTestLndMacaroonHex(ops) {
+  const enc = new TextEncoder();
+  const varint = (n) => {
+    const out = [];
+    let v = n;
+    while (v >= 0x80) {
+      out.push((v & 0x7f) | 0x80);
+      v >>>= 7;
+    }
+    out.push(v);
+    return out;
+  };
+  const lenDelim = (field, data) => [...varint((field << 3) | 2), ...varint(data.length), ...data];
+  const proto = [];
+  for (const op of ops) {
+    const opBuf = [...lenDelim(1, [...enc.encode(op.entity)])];
+    for (const act of op.actions) {
+      opBuf.push(...lenDelim(2, [...enc.encode(act)]));
+    }
+    proto.push(...lenDelim(3, opBuf));
+  }
+  const id = [0x03, ...proto];
+  const loc = [...enc.encode("lnd")];
+  const sig = new Array(32).fill(0xaa);
+  const full = [0x02, 0x01, ...varint(loc.length), ...loc, 0x02, ...varint(id.length), ...id, 0x00, 0x00, 0x06, ...varint(sig.length), ...sig];
+  return full.map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+test("assertReadOnlyMacaroon accepts LND readonly macaroon and refuses admin/write macaroons", () => {
+  const roHex = buildTestLndMacaroonHex([
+    { entity: "info", actions: ["read"] },
+    { entity: "onchain", actions: ["read"] },
+    { entity: "offchain", actions: ["read"] },
+  ]);
+  assert.doesNotThrow(() => assertReadOnlyMacaroon(roHex));
+
+  const adminHex = buildTestLndMacaroonHex([
+    { entity: "info", actions: ["read"] },
+    { entity: "onchain", actions: ["read", "write"] },
+  ]);
+  assert.throws(() => assertReadOnlyMacaroon(adminHex), /over-privileged/i);
+  assert.throws(() => assertReadOnlyMacaroon("0000deadbeef0000"), /unsupported/i);
+});
 
 test("formatSats and formatBtcFromSats format integers and strings accurately without float drift", () => {
   assert.equal(formatSats(0), "0 sats");
@@ -90,12 +135,13 @@ test("nodesInventory aggregates two LND nodes with exact satoshi totals and liqu
     peers: "12",
     totalBtc: "0.42650000 BTC",
     totalSats: "42,650,000 sats",
-    lightningLocal: "25,100,000 sats",
+    lightningLocal: "25,000,000 sats",
+    pendingLocal: "100,000 sats",
     lightningRemote: "18,000,000 sats",
     onchainConfirmed: "17,500,000 sats",
     onchainUnconfirmed: "50,000 sats",
     summary:
-      "Tower LND 1 (alpha-node) • Total: 0.42650000 BTC • Outbound: 25,100,000 sats • Inbound: 18,000,000 sats • On-chain: 17,500,000 sats • 10 active / 12 total • synced",
+      "Tower LND 1 (alpha-node) • Total: 0.42650000 BTC • Outbound: 25,000,000 sats • Inbound: 18,000,000 sats • On-chain: 17,500,000 sats • 10 active / 12 total • synced",
   });
   assert.equal(res.nodes[1].synced, "syncing");
   assert.equal(res.nodes[1].totalBtc, "0.00000000 BTC");

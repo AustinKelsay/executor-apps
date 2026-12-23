@@ -68,7 +68,9 @@ function isRetryableError(err: unknown): boolean {
     typeof err === "object" && err !== null && "status" in err
       ? Number((err as { status: unknown }).status)
       : NaN;
-  if (status === 429 || (status >= 500 && status <= 504)) return true;
+  if (Number.isFinite(status)) {
+    return status === 429 || (status >= 500 && status <= 504);
+  }
   const msg = err instanceof Error ? err.message : String(err);
   return /\b(429|500|502|503|504)\b/i.test(msg);
 }

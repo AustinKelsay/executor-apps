@@ -9,11 +9,19 @@ import {
   string,
 } from "apps";
 import {
+  assertReadOnlyMacaroon,
   channelsInventory,
   nodesInventory,
   type LndGet,
   type LndGetInfo,
 } from "./inventory.js";
+
+const ALLOWED_PATHS = new Set([
+  "/v1/getinfo",
+  "/v1/balance/blockchain",
+  "/v1/balance/channels",
+  "/v1/channels",
+]);
 
 interface LndFields {
   readonly label: string;
@@ -24,7 +32,10 @@ interface LndFields {
 function normalizeBaseUrl(raw: string): string {
   const url = new URL(raw.trim());
   const isLoopback =
-    url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1";
+    url.hostname === "127.0.0.1" ||
+    url.hostname === "localhost" ||
+    url.hostname === "::1" ||
+    url.hostname === "[::1]";
   if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback)) {
     throw new Error("LND restUrl must use https:// (or http:// only for localhost)");
   }
@@ -37,10 +48,11 @@ function makeLndGetter(
 ): LndGet {
   const base = normalizeBaseUrl(fields.restUrl);
   const mac = fields.macaroonHex.trim();
-  if (!/^[0-9a-fA-F]+$/.test(mac) || mac.length % 2 !== 0) {
-    throw new Error("Invalid LND readonly macaroon hex");
-  }
+  assertReadOnlyMacaroon(mac);
   return async <T>(path: string): Promise<T> => {
+    if (!ALLOWED_PATHS.has(path)) {
+      throw new Error(`Disallowed LND REST path: ${path}`);
+    }
     const response = await ctx.fetch(`${base}${path}`, {
       method: "GET",
       signal: ctx.signal,

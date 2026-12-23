@@ -10,6 +10,11 @@ export interface BitcoinBalances {
     readonly untrusted_pending?: number | null;
     readonly immature?: number | null;
   } | null;
+  readonly watchonly?: {
+    readonly trusted?: number | null;
+    readonly untrusted_pending?: number | null;
+    readonly immature?: number | null;
+  } | null;
 }
 
 export interface BitcoinBlockchainInfo {
@@ -52,21 +57,35 @@ export interface BitcoinWalletCaller {
 }
 
 export interface BitcoinWatchOptions {
+  readonly maxRange?: number;
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
 const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
 const SATS_PER_BTC = 100_000_000n;
-const PRIVATE_KEY_RE = /\b[xyzuvtYZUVT]prv[1-9A-HJ-NP-Za-km-z]{20,}\b|\b[5KLc][1-9A-HJ-NP-Za-km-z]{50,51}\b/;
+const PRIVATE_KEY_RE =
+  /\b[xyzuvtYZUVT]prv[1-9A-HJ-NP-Za-km-z]{20,}\b|\b[59][1-9A-HJ-NP-Za-km-z]{50}\b|\b[KLc][1-9A-HJ-NP-Za-km-z]{51}\b/;
+const ALLOWED_DESCRIPTOR_PREFIX_RE =
+  /^(?:addr|pk|pkh|sh|wpkh|wsh|tr|combo|multi|sortedmulti|rawtr)\(.+\)(?:#[0-9a-zA-Z]{8})?$/;
 
 function isRetryableError(err: unknown): boolean {
+  const rpcCode =
+    typeof err === "object" && err !== null && "rpcCode" in err
+      ? Number((err as { rpcCode: unknown }).rpcCode)
+      : NaN;
+  if (Number.isFinite(rpcCode)) {
+    // Only retry Bitcoin Core warm-up (-28), never deterministic JSON-RPC errors
+    return rpcCode === -28;
+  }
   const status =
     typeof err === "object" && err !== null && "status" in err
       ? Number((err as { status: unknown }).status)
       : NaN;
-  if (status === 429 || (status >= 500 && status <= 504)) return true;
+  if (Number.isFinite(status)) {
+    return status === 429 || status === 502 || status === 503 || status === 504;
+  }
   const msg = err instanceof Error ? err.message : String(err);
-  return /\b(429|500|502|503|504)\b/i.test(msg);
+  return /\b(429|502|503|504)\b/i.test(msg);
 }
 
 async function withRetry<T>(fn: () => Promise<T>, sleep: (ms: number) => Promise<void>): Promise<T> {
@@ -81,9 +100,14 @@ async function withRetry<T>(fn: () => Promise<T>, sleep: (ms: number) => Promise
   }
 }
 
-export function btcToSats(btc: number | null | undefined): bigint {
-  if (btc === null || btc === undefined) return 0n;
-  if (!Number.isFinite(btc)) throw new Error("Invalid BTC amount");
+export function btcToSats(btc: number | null | undefined, required = false): bigint {
+  if (btc === null || btc === undefined) {
+    if (required) throw new Error("Missing required BTC amount");
+    return 0n;
+  }
+  if (typeof btc !== "number" || !Number.isFinite(btc)) {
+    throw new Error("Invalid BTC amount");
+  }
   return BigInt(Math.round(btc * 100_000_000));
 }
 
@@ -110,6 +134,7 @@ export function expandScanDescriptors(raw: string, maxRange = 1000): ScanDescrip
   if (PRIVATE_KEY_RE.test(text)) {
     throw new Error("Refusing private key material: only watch-only public descriptors or addresses are permitted");
   }
+  const boundedRange = Math.min(Math.max(Math.trunc(maxRange), 1), 100_000);
 
   const lines = text
     .split(/\r?\n/)
@@ -118,21 +143,36 @@ export function expandScanDescriptors(raw: string, maxRange = 1000): ScanDescrip
 
   const out: ScanDescriptorObject[] = [];
   for (const line of lines) {
-    // Strip trailing checksum (#xxxxxxxx) if expanding multipath <a;b> since checksum changes per branch
-    const multipath = line.match(/<(\d+;\d+)>/);
+    if (!ALLOWED_DESCRIPTOR_PREFIX_RE.test(line)) {
+      throw new Error(
+        "Unsupported watch-only descriptor syntax: expected a public Bitcoin Core output descriptor (wpkh/sh/wsh/tr/pkh/combo/multi/sortedmulti) or addr(...)",
+      );
+    }
+
+    const multipathMatches = [...line.matchAll(/<(\d+(?:;\d+)+)>/g)];
     const expanded: string[] = [];
-    if (multipath) {
+    if (multipathMatches.length > 0) {
       const noChecksum = line.replace(/#[0-9a-zA-Z]{8}$/, "");
-      const [first, second] = multipath[1].split(";");
-      expanded.push(noChecksum.replace(multipath[0], first));
-      expanded.push(noChecksum.replace(multipath[0], second));
+      const branchLists = multipathMatches.map((m) => m[1].split(";"));
+      const branchCount = branchLists[0].length;
+      if (branchLists.some((b) => b.length !== branchCount)) {
+        throw new Error("Mismatched BIP 389 multipath branch counts in descriptor");
+      }
+      for (let i = 0; i < branchCount; i += 1) {
+        let idx = 0;
+        const candidate = noChecksum.replace(/<(\d+(?:;\d+)+)>/g, () => branchLists[idx++][i]);
+        expanded.push(candidate);
+      }
     } else {
       expanded.push(line);
     }
 
     for (const desc of expanded) {
+      if (desc.includes("<") || desc.includes(">")) {
+        throw new Error("Malformed multipath syntax remained in expanded descriptor");
+      }
       if (desc.includes("/*")) {
-        out.push({ desc, range: [0, maxRange] });
+        out.push({ desc, range: [0, boundedRange] });
       } else {
         out.push(desc);
       }
@@ -167,7 +207,10 @@ export async function walletsInventory(
 
   for (const caller of callers) {
     if (caller.descriptor) {
-      const scanObjects = expandScanDescriptors(caller.descriptor);
+      const maxRange = options.maxRange ?? 1000;
+      const scanObjects = expandScanDescriptors(caller.descriptor, maxRange);
+      const hasRanged = scanObjects.some((o) => typeof o === "object");
+      const scanRange = hasRanged ? `0..${Math.min(Math.max(Math.trunc(maxRange), 1), 100_000)}` : "exact";
       const chainInfo = await withRetry(
         () => caller.rpc<BitcoinBlockchainInfo>("getblockchaininfo", []),
         sleep,
@@ -182,7 +225,7 @@ export async function walletsInventory(
       const label = (caller.label ?? "").trim() || "Cold Storage";
       const chain = (chainInfo?.chain ?? "main").trim() || "main";
       const blockHeight = String(scan.height ?? chainInfo?.blocks ?? 0);
-      const confirmedSats = btcToSats(scan.total_amount);
+      const confirmedSats = btcToSats(scan.total_amount, true);
       const balanceBtc = formatBtcFromSats(confirmedSats);
       const balanceSats = formatSats(confirmedSats);
       const utxos = String(scan.unspents.length);
@@ -193,19 +236,23 @@ export async function walletsInventory(
         wallet: "descriptor",
         chain,
         blockHeight,
+        scanRange,
         balanceBtc,
         balanceSats,
         confirmedBtc: balanceBtc,
         unconfirmedBtc: "0.00000000 BTC",
         utxos,
         descriptors: "true",
-        summary: `${label} (descriptor) • Balance: ${balanceBtc} (${balanceSats}) • ${utxos} UTXOs • ${chain} @ ${blockHeight}`,
+        summary: `${label} (descriptor, range ${scanRange}) • Balance: ${balanceBtc} (${balanceSats}) • ${utxos} UTXOs • ${chain} @ ${blockHeight}`,
       });
       continue;
     }
 
     const info = await assertWatchOnly(caller.rpc, sleep);
     const balances = await withRetry(() => caller.rpc<BitcoinBalances>("getbalances", []), sleep);
+    if (!balances || (balances.mine === undefined && balances.watchonly === undefined)) {
+      throw new Error("Malformed Bitcoin Core getbalances response");
+    }
     const chainInfo = await withRetry(
       () => caller.rpc<BitcoinBlockchainInfo>("getblockchaininfo", []),
       sleep,
@@ -220,8 +267,18 @@ export async function walletsInventory(
     const chain = (chainInfo?.chain ?? "main").trim() || "main";
     const blockHeight = String(chainInfo?.blocks ?? 0);
 
-    const confirmedSats = btcToSats(balances?.mine?.trusted) + btcToSats(balances?.mine?.immature);
-    const unconfirmedSats = btcToSats(balances?.mine?.untrusted_pending);
+    const bucket = balances.watchonly ?? balances.mine;
+    const confirmedSats =
+      btcToSats(balances.mine?.trusted) +
+      btcToSats(balances.mine?.immature) +
+      btcToSats(balances.watchonly?.trusted) +
+      btcToSats(balances.watchonly?.immature);
+    const unconfirmedSats =
+      btcToSats(balances.mine?.untrusted_pending) +
+      btcToSats(balances.watchonly?.untrusted_pending);
+    if (bucket?.trusted === undefined || bucket?.trusted === null) {
+      throw new Error("Missing required trusted balance in Bitcoin Core getbalances response");
+    }
     const totalSatsVal = confirmedSats + unconfirmedSats;
 
     const balanceBtc = formatBtcFromSats(totalSatsVal);
@@ -237,6 +294,7 @@ export async function walletsInventory(
       wallet: walletName,
       chain,
       blockHeight,
+      scanRange: "wallet",
       balanceBtc,
       balanceSats,
       confirmedBtc,
@@ -262,7 +320,7 @@ export async function utxosInventory(
 
   for (const caller of callers) {
     if (caller.descriptor) {
-      const scanObjects = expandScanDescriptors(caller.descriptor);
+      const scanObjects = expandScanDescriptors(caller.descriptor, options.maxRange ?? 1000);
       const scan = await withRetry(
         () => caller.rpc<ScanTxOutSetResult>("scantxoutset", ["start", scanObjects]),
         sleep,
@@ -276,7 +334,7 @@ export async function utxosInventory(
         if (!u?.txid || typeof u.txid !== "string" || typeof u.vout !== "number") {
           throw new Error("Malformed Bitcoin Core scantxoutset UTXO entry");
         }
-        const sats = btcToSats(u.amount);
+        const sats = btcToSats(u.amount, true);
         const amountBtc = formatBtcFromSats(sats);
         const amountSats = formatSats(sats);
         const confs =
@@ -284,7 +342,7 @@ export async function utxosInventory(
         const confirmations = String(confs);
         const outpoint = `${u.txid}:${u.vout}`;
         utxos.push({
-          id: outpoint,
+          id: `${walletLabel}:${outpoint}`,
           wallet: walletLabel,
           txid: u.txid,
           vout: String(u.vout),
@@ -309,7 +367,7 @@ export async function utxosInventory(
       if (!u?.txid || typeof u.txid !== "string" || typeof u.vout !== "number") {
         throw new Error("Malformed Bitcoin Core UTXO entry");
       }
-      const sats = btcToSats(u.amount);
+      const sats = btcToSats(u.amount, true);
       const amountBtc = formatBtcFromSats(sats);
       const amountSats = formatSats(sats);
       const confirmations = String(u.confirmations ?? 0);
@@ -320,7 +378,7 @@ export async function utxosInventory(
       parts.push(outpoint);
 
       utxos.push({
-        id: outpoint,
+        id: `${walletLabel}:${outpoint}`,
         wallet: walletLabel,
         txid: u.txid,
         vout: String(u.vout),

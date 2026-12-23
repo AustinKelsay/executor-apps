@@ -164,7 +164,7 @@ test("transactionsPage paginates with cursor, formats inflow/outflow, and return
   assert.equal(calls[0].body.end_date, "2026-12-21");
   assert.equal(calls[0].body.options.offset, 0);
   assert.equal(calls[0].body.options.count, 1);
-  assert.equal(page1.nextCursor, "1");
+  assert.equal(page1.nextCursor, "2026-11-21..2026-12-21:1");
   assert.equal(page1.total, 2);
   assert.deepEqual(page1.transactions[0], {
     id: "tx_1",
@@ -179,13 +179,16 @@ test("transactionsPage paginates with cursor, formats inflow/outflow, and return
     summary: "2026-12-20 • Corner Coffee • $6.50 (outflow) • FOOD_AND_DRINK / COFFEE",
   });
 
+  // Simulate crossing UTC midnight on page 2: cursor keeps original pinned date window
   const page2 = await transactionsPage(call, {
     days: 30,
     pageSize: 1,
     cursor: page1.nextCursor,
-    now,
+    now: new Date("2026-12-22T00:05:00Z"),
     sleep: async () => {},
   });
+  assert.equal(calls[1].body.start_date, "2026-11-21");
+  assert.equal(calls[1].body.end_date, "2026-12-21");
   assert.equal(calls[1].body.options.offset, 1);
   assert.equal(page2.nextCursor, null);
   assert.equal(page2.total, 2);

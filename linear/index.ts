@@ -65,8 +65,29 @@ const linear = defineProvider({
 export default defineApp(
   { user: { accounts: { linear: linear.many() } } },
   async ({ user }) => {
-    const getKey = () => {
-      const acct = user?.accounts.linear?.[0];
+    const getKey = (filter?: string) => {
+      const linked = user?.accounts.linear ?? [];
+      if (linked.length === 0) {
+        throw new Error("No Linear account is linked. Connect one first.");
+      }
+      const needle = filter?.trim().toLowerCase();
+      if (needle) {
+        const match = linked.find(
+          (a) =>
+            (a.externalId ?? "").toLowerCase() === needle ||
+            (a.id ?? "").toLowerCase() === needle,
+        );
+        if (!match?.fields?.apiKey) {
+          throw new Error("No linked Linear account matches the requested `account` ID.");
+        }
+        return match.fields.apiKey;
+      }
+      if (linked.length > 1) {
+        throw new Error(
+          "Multiple Linear accounts are linked; pass `account` (externalId or account ID) explicitly.",
+        );
+      }
+      const acct = linked[0];
       if (!acct?.fields?.apiKey) throw new Error("No Linear account is linked. Connect one first.");
       return acct.fields.apiKey;
     };
@@ -75,6 +96,7 @@ export default defineApp(
       {
         description: "List a page of Linear issues with state, assignee, labels, description and comments.",
         input: object({
+          account: string().optional(),
           cursor: string().optional(),
           pageSize: number().optional(),
           includeArchived: boolean().optional(),
@@ -82,7 +104,7 @@ export default defineApp(
       },
       async (ctx, input) =>
         issuesPage(
-          (q, vars) => linearGraphql<LinearIssuesResponse>(ctx, getKey(), q, vars),
+          (q, vars) => linearGraphql<LinearIssuesResponse>(ctx, getKey(input.account), q, vars),
           {
             cursor: input.cursor,
             pageSize: input.pageSize,
@@ -94,13 +116,15 @@ export default defineApp(
     const teams = query(
       {
         description: "List Linear teams with their IDs, keys and names.",
-        input: object({}),
+        input: object({
+          account: string().optional(),
+        }),
       },
-      async (ctx) => {
+      async (ctx, input) => {
         const res = await linearGraphql<{
           data?: { teams?: { nodes?: { id: string; key: string; name: string }[] } };
           errors?: { message?: string }[];
-        }>(ctx, getKey(), "{ teams { nodes { id key name } } }");
+        }>(ctx, getKey(input.account), "{ teams { nodes { id key name } } }");
         if (res.errors?.length) throw new Error(res.errors[0]?.message || "Linear GraphQL error");
         return { teams: res.data?.teams?.nodes ?? [] };
       },
@@ -110,20 +134,22 @@ export default defineApp(
       {
         description: "Create a new Linear issue in a team.",
         input: object({
+          account: string().optional(),
           teamId: string({ minLength: 1 }),
           title: string({ minLength: 1 }),
           description: string().optional(),
         }),
       },
       async (ctx, input) => {
+        const { account, ...issueInput } = input;
         const res = await linearGraphql<{
           data?: { issueCreate?: { success: boolean; issue?: { id: string; identifier: string; url: string } } };
           errors?: { message?: string }[];
         }>(
           ctx,
-          getKey(),
+          getKey(account),
           "mutation($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { id identifier url } } }",
-          { input },
+          { input: issueInput },
         );
         if (res.errors?.length) throw new Error(res.errors[0]?.message || "Linear GraphQL error");
         return res.data?.issueCreate ?? { success: false };
@@ -134,19 +160,21 @@ export default defineApp(
       {
         description: "Add a comment to a Linear issue by issue ID.",
         input: object({
+          account: string().optional(),
           issueId: string({ minLength: 1 }),
           body: string({ minLength: 1 }),
         }),
       },
       async (ctx, input) => {
+        const { account, ...commentInput } = input;
         const res = await linearGraphql<{
           data?: { commentCreate?: { success: boolean; comment?: { id: string; url: string } } };
           errors?: { message?: string }[];
         }>(
           ctx,
-          getKey(),
+          getKey(account),
           "mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success comment { id url } } }",
-          { input },
+          { input: commentInput },
         );
         if (res.errors?.length) throw new Error(res.errors[0]?.message || "Linear GraphQL error");
         return res.data?.commentCreate ?? { success: false };

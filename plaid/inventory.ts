@@ -74,7 +74,9 @@ function isRetryableError(err: unknown): boolean {
     typeof err === "object" && err !== null && "status" in err
       ? Number((err as { status: unknown }).status)
       : NaN;
-  if (status === 429 || (status >= 500 && status <= 504)) return true;
+  if (Number.isFinite(status)) {
+    return status === 429 || (status >= 500 && status <= 504);
+  }
   const msg = err instanceof Error ? err.message : String(err);
   return /\b(429|500|502|503|504)\b/i.test(msg);
 }
@@ -212,21 +214,31 @@ export async function transactionsPage(
   const count = Math.min(Math.max(Math.trunc(options.pageSize ?? 100), 1), 500);
 
   let offset = 0;
+  let pinnedStart: string | null = null;
+  let pinnedEnd: string | null = null;
   if (options.cursor !== undefined && options.cursor !== "") {
-    if (!/^\d+$/.test(options.cursor)) {
+    const pinned = options.cursor.match(/^(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2}):(\d+)$/);
+    if (pinned) {
+      pinnedStart = pinned[1];
+      pinnedEnd = pinned[2];
+      offset = Number.parseInt(pinned[3], 10);
+    } else if (/^\d+$/.test(options.cursor)) {
+      offset = Number.parseInt(options.cursor, 10);
+    } else {
       throw new Error("Invalid Plaid transactions cursor");
     }
-    offset = Number.parseInt(options.cursor, 10);
   }
 
   const endDate = options.now ? new Date(options.now.getTime()) : new Date();
   const startDate = new Date(endDate.getTime() - days * 86_400_000);
+  const startStr = pinnedStart ?? formatDateUtc(startDate);
+  const endStr = pinnedEnd ?? formatDateUtc(endDate);
 
   const response = await withRetry(
     () =>
       call<PlaidTransactionsResponse>("/transactions/get", {
-        start_date: formatDateUtc(startDate),
-        end_date: formatDateUtc(endDate),
+        start_date: startStr,
+        end_date: endStr,
         options: { count, offset },
       }),
     sleep,
@@ -249,9 +261,12 @@ export async function transactionsPage(
     const merchant = (tx.merchant_name ?? "").trim() || rawName || "(unnamed transaction)";
     const name = rawName || merchant;
     const currency = (tx.iso_currency_code ?? tx.unofficial_currency_code ?? "USD").trim().toUpperCase();
-    const rawAmount = typeof tx.amount === "number" && Number.isFinite(tx.amount) ? tx.amount : 0;
+    if (typeof tx.amount !== "number" || !Number.isFinite(tx.amount)) {
+      throw new Error("Missing or invalid Plaid transaction amount");
+    }
+    const rawAmount = tx.amount;
     const direction = rawAmount < 0 ? "inflow" : "outflow";
-    const amount = formatCurrency(Math.abs(rawAmount), currency) ?? "$0.00";
+    const amount = formatCurrency(Math.abs(rawAmount), currency)!;
     const pending = tx.pending ? "true" : "false";
     const category = formatCategory(tx);
 
@@ -276,7 +291,7 @@ export async function transactionsPage(
   const nextOffset = offset + transactions.length;
   return {
     transactions,
-    nextCursor: nextOffset < total ? String(nextOffset) : null,
+    nextCursor: nextOffset < total ? `${startStr}..${endStr}:${nextOffset}` : null,
     total,
   };
 }

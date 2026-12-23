@@ -86,6 +86,15 @@ test("Gmail body decoding prefers nested text/plain and strips HTML cleanly when
     },
   };
   assert.equal(decodeMessageBody(htmlOnly), "Update Tea & biscuits — 2pm");
+
+  const inlineTextAttachment = {
+    mimeType: "multipart/mixed",
+    parts: [
+      { filename: "notes.txt", mimeType: "text/plain", body: { data: b64url("Attachment text must not win") } },
+      { mimeType: "text/html", body: { data: b64url("<p>Actual email body</p>") } },
+    ],
+  };
+  assert.equal(decodeMessageBody(inlineTextAttachment), "Actual email body");
 });
 
 test("malformed pages, invalid cursors, and mismatched message IDs are rejected", async () => {
@@ -124,7 +133,9 @@ test("transient 403/429 rate-limit errors are retried with backoff while 404 fai
     async () => ({ messages: [{ id: "m9", threadId: "t9" }] }),
     async (id) => {
       attempts += 1;
-      if (attempts === 1) throw Object.assign(new Error("Forbidden"), { status: 403 });
+      if (attempts === 1) {
+        throw Object.assign(new Error("Rate limit exceeded"), { status: 403, reason: "rateLimitExceeded" });
+      }
       if (attempts === 2) throw new Error("Request failed with status 429");
       return { id, threadId: "t9", payload: { headers: [{ name: "Subject", value: "Recovered" }] } };
     },
@@ -134,6 +145,23 @@ test("transient 403/429 rate-limit errors are retried with backoff while 404 fai
   assert.equal(attempts, 3);
   assert.deepEqual(delays, [1000, 2000]);
   assert.equal(page.messages[0].subject, "Recovered");
+
+  let perm403Attempts = 0;
+  await assert.rejects(
+    inventoryPage(
+      async () => ({ messages: [{ id: "m11", threadId: "t11" }] }),
+      async () => {
+        perm403Attempts += 1;
+        throw Object.assign(new Error("Insufficient Permission"), {
+          status: 403,
+          reason: "insufficientPermissions",
+        });
+      },
+      "owner@example.invalid",
+      { sleep: async () => {} },
+    ),
+  );
+  assert.equal(perm403Attempts, 1);
 
   let notFoundAttempts = 0;
   await assert.rejects(
