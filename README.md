@@ -39,7 +39,7 @@ executor apps deploy --app "$BTC_APP_ID" --files bitcoin-watch --message "Deploy
 
 ## Tests
 
-All 29 synthetic unit tests run offline with zero credentials or network access:
+All synthetic unit tests run offline with zero credentials or network access:
 
 ```bash
 node --test drive/inventory.test.mjs gmail/inventory.test.mjs linear/inventory.test.mjs plaid/inventory.test.mjs lnd/inventory.test.mjs bitcoin-watch/inventory.test.mjs

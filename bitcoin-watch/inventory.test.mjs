@@ -32,6 +32,21 @@ test("expandScanDescriptors handles multipath <0;1>, ranged descriptors, address
     "addr(bc1qexampleaddress123)",
     "addr(bc1qexampleaddress456)",
   ]);
+  assert.deepEqual(
+    expandScanDescriptors(
+      "wsh(sortedmulti(2,xpubA/<0;1>/*,xpubB/<0;1>/*))#abcd1234",
+      2000,
+    ),
+    [
+      { desc: "wsh(sortedmulti(2,xpubA/0/*,xpubB/0/*))", range: [0, 2000] },
+      { desc: "wsh(sortedmulti(2,xpubA/1/*,xpubB/1/*))", range: [0, 2000] },
+    ],
+  );
+  assert.throws(() => expandScanDescriptors("arbitrary text not a descriptor"), /unsupported/i);
+  assert.throws(
+    () => expandScanDescriptors("wpkh(92Pg46rUhgTT7romnV7iGW6W1gbGdeezqdbJCzShkCsYNzyyNcc)"),
+    /private key/i,
+  );
   assert.throws(
     () => expandScanDescriptors("wpkh(xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi/0/*)"),
     /private key/i,
@@ -84,6 +99,7 @@ test("walletsInventory scans descriptors via scantxoutset on pruned wallet-less 
     wallet: "descriptor",
     chain: "main",
     blockHeight: "981252",
+    scanRange: "0..1000",
     balanceBtc: "1.75000000 BTC",
     balanceSats: "175,000,000 sats",
     confirmedBtc: "1.75000000 BTC",
@@ -91,7 +107,7 @@ test("walletsInventory scans descriptors via scantxoutset on pruned wallet-less 
     utxos: "2",
     descriptors: "true",
     summary:
-      "Cold Vault (descriptor) • Balance: 1.75000000 BTC (175,000,000 sats) • 2 UTXOs • main @ 981252",
+      "Cold Vault (descriptor, range 0..1000) • Balance: 1.75000000 BTC (175,000,000 sats) • 2 UTXOs • main @ 981252",
   });
 });
 
@@ -119,7 +135,7 @@ test("utxosInventory scans descriptors via scantxoutset and computes confirmatio
 
   assert.equal(res.total, 1);
   assert.deepEqual(res.utxos[0], {
-    id: "txscan1:0",
+    id: "Cold Vault:txscan1:0",
     wallet: "Cold Vault",
     txid: "txscan1",
     vout: "0",
@@ -129,6 +145,55 @@ test("utxosInventory scans descriptors via scantxoutset and computes confirmatio
     label: "",
     summary: "Cold Vault • 0.50000000 BTC (50,000,000 sats) • 53 confs • txscan1:0",
   });
+});
+
+test("utxosInventory scopes IDs per watch target and legacy watchonly balances are summed", async () => {
+  const utxos = await utxosInventory(
+    [
+      {
+        label: "Vault A",
+        descriptor: "addr(bc1qexampleaddress123)",
+        rpc: async () => ({
+          success: true,
+          height: 900000,
+          total_amount: 0.25,
+          unspents: [{ txid: "sharedtx", vout: 0, amount: 0.25, height: 899990 }],
+        }),
+      },
+      {
+        label: "Vault B",
+        descriptor: "addr(bc1qexampleaddress123)",
+        rpc: async () => ({
+          success: true,
+          height: 900000,
+          total_amount: 0.25,
+          unspents: [{ txid: "sharedtx", vout: 0, amount: 0.25, height: 899990 }],
+        }),
+      },
+    ],
+    { sleep: async () => {} },
+  );
+  assert.deepEqual(
+    utxos.utxos.map((u) => u.id),
+    ["Vault A:sharedtx:0", "Vault B:sharedtx:0"],
+  );
+
+  const legacy = await walletsInventory(
+    [
+      {
+        label: "Legacy Watch",
+        wallet: "legacy-w",
+        rpc: async (method) => {
+          if (method === "getwalletinfo") return { walletname: "legacy-w", private_keys_enabled: false, descriptors: false };
+          if (method === "getbalances") return { watchonly: { trusted: 1.5, untrusted_pending: 0, immature: 0 } };
+          if (method === "getblockchaininfo") return { chain: "main", blocks: 900000 };
+          return [{ txid: "t1", vout: 0, amount: 1.5, confirmations: 10 }];
+        },
+      },
+    ],
+    { sleep: async () => {} },
+  );
+  assert.equal(legacy.wallets[0].balanceBtc, "1.50000000 BTC");
 });
 
 test("walletsInventory reads watch-only Bitcoin Core wallet balances, UTXO count, and chain height", async () => {
@@ -181,6 +246,7 @@ test("walletsInventory reads watch-only Bitcoin Core wallet balances, UTXO count
     wallet: "cold-watch",
     chain: "main",
     blockHeight: "890555",
+    scanRange: "wallet",
     balanceBtc: "1.25100000 BTC",
     balanceSats: "125,100,000 sats",
     confirmedBtc: "1.25000000 BTC",

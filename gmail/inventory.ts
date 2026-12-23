@@ -31,13 +31,34 @@ const MAX_BODY_CHARS = 256 * 1024;
 const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16000, 32000];
 const PACE_MS = 120;
 
+const RETRYABLE_403_REASONS = new Set([
+  "rateLimitExceeded",
+  "userRateLimitExceeded",
+  "quotaExceeded",
+  "dailyLimitExceeded",
+  "backendError",
+]);
+
 function isRetryableGmailError(err: unknown): boolean {
-  const status = typeof err === "object" && err !== null && "status" in err ? Number((err as { status: unknown }).status) : NaN;
-  if (status === 403 || status === 429 || (status >= 500 && status <= 504)) {
-    return true;
+  const status =
+    typeof err === "object" && err !== null && "status" in err
+      ? Number((err as { status: unknown }).status)
+      : NaN;
+  const reason =
+    typeof err === "object" && err !== null && "reason" in err && typeof (err as { reason: unknown }).reason === "string"
+      ? (err as { reason: string }).reason.trim()
+      : "";
+  if (Number.isFinite(status)) {
+    if (status === 429 || (status >= 500 && status <= 504)) return true;
+    if (status === 403) {
+      if (reason) return RETRYABLE_403_REASONS.has(reason);
+      const msg = err instanceof Error ? err.message : String(err);
+      return /rateLimitExceeded|userRateLimitExceeded|quotaExceeded|dailyLimitExceeded|rate limit/i.test(msg);
+    }
+    return false;
   }
   const msg = err instanceof Error ? err.message : String(err);
-  return /\b(403|429|500|502|503|504)\b|rateLimitExceeded|userRateLimitExceeded/i.test(msg);
+  return /\b(429|500|502|503|504)\b|rateLimitExceeded|userRateLimitExceeded/i.test(msg);
 }
 
 async function withRetry<T>(fn: () => Promise<T>, sleep: (ms: number) => Promise<void>): Promise<T> {
@@ -76,11 +97,17 @@ function htmlToPlainText(html: string): string {
     .trim();
 }
 
+function isAttachmentPart(part: GmailPart): boolean {
+  if (part.filename && part.filename.trim().length > 0) return true;
+  const disp = headerValue(part, "Content-Disposition").toLowerCase();
+  return disp.startsWith("attachment");
+}
+
 export function decodeMessageBody(payload: GmailPart | undefined): string {
   let plain: string | undefined;
   let html: string | undefined;
   const walk = (part: GmailPart) => {
-    if (part.filename && part.body?.attachmentId) return;
+    if (isAttachmentPart(part)) return;
     if (part.body?.data && part.mimeType === "text/plain" && plain === undefined) {
       plain = decodeBase64Url(part.body.data);
     }

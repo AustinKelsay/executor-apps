@@ -20,7 +20,6 @@ import {
 const PLAID_HOSTS: Record<string, string> = {
   production: "https://production.plaid.com",
   sandbox: "https://sandbox.plaid.com",
-  development: "https://development.plaid.com",
 };
 
 interface PlaidFields {
@@ -79,7 +78,7 @@ function makePlaidCaller(
 
 const plaid = defineProvider({
   name: "Plaid Read-Only",
-  hosts: ["production.plaid.com", "sandbox.plaid.com", "development.plaid.com"],
+  hosts: ["production.plaid.com", "sandbox.plaid.com"],
   auth: {
     credentials: secrets({
       label: "Plaid Item Credentials",

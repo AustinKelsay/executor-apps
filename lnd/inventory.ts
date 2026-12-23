@@ -53,9 +53,118 @@ function isRetryableError(err: unknown): boolean {
     typeof err === "object" && err !== null && "status" in err
       ? Number((err as { status: unknown }).status)
       : NaN;
-  if (status === 429 || (status >= 500 && status <= 504)) return true;
+  if (Number.isFinite(status)) {
+    return status === 429 || (status >= 500 && status <= 504);
+  }
   const msg = err instanceof Error ? err.message : String(err);
   return /\b(429|500|502|503|504)\b/i.test(msg);
+}
+
+function readVarint(bytes: Uint8Array, pos: number): { value: number; next: number } {
+  let value = 0;
+  let shift = 0;
+  let i = pos;
+  while (i < bytes.length) {
+    const b = bytes[i++];
+    value |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return { value: value >>> 0, next: i };
+    shift += 7;
+    if (shift > 35) throw new Error("Invalid varint in LND macaroon");
+  }
+  throw new Error("Truncated varint in LND macaroon");
+}
+
+function parseOpActions(opBytes: Uint8Array): string[] {
+  const actions: string[] = [];
+  const dec = new TextDecoder("utf-8", { fatal: true });
+  let pos = 0;
+  while (pos < opBytes.length) {
+    const { value: tag, next } = readVarint(opBytes, pos);
+    pos = next;
+    const field = tag >>> 3;
+    const wire = tag & 0x7;
+    if (wire === 2) {
+      const { value: len, next: dStart } = readVarint(opBytes, pos);
+      const dEnd = dStart + len;
+      if (dEnd > opBytes.length) throw new Error("Truncated LND macaroon op");
+      if (field === 2) actions.push(dec.decode(opBytes.subarray(dStart, dEnd)));
+      pos = dEnd;
+    } else if (wire === 0) {
+      pos = readVarint(opBytes, pos).next;
+    } else {
+      throw new Error("Unsupported wire type in LND macaroon op");
+    }
+  }
+  return actions;
+}
+
+/**
+ * Decodes an LND v2 binary macaroon's unencrypted identifier packet and refuses
+ * any macaroon that grants non-read actions (such as admin.macaroon or invoice.macaroon).
+ */
+export function assertReadOnlyMacaroon(macaroonHex: string): void {
+  const hex = macaroonHex.trim();
+  if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length % 2 !== 0 || hex.length < 16) {
+    throw new Error("Invalid LND readonly macaroon hex");
+  }
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  if (bytes[0] !== 0x02) {
+    throw new Error("Unsupported LND macaroon version (expected v2 binary macaroon)");
+  }
+  // Parse v2 binary packets until end-of-section (0x00) to locate identifier (field 0x02)
+  let pos = 1;
+  let identifier: Uint8Array | null = null;
+  while (pos < bytes.length) {
+    const field = bytes[pos++];
+    if (field === 0x00) break;
+    const { value: len, next } = readVarint(bytes, pos);
+    const end = next + len;
+    if (end > bytes.length) throw new Error("Truncated LND macaroon packet");
+    if (field === 0x02) {
+      identifier = bytes.subarray(next, end);
+      break;
+    }
+    pos = end;
+  }
+  if (!identifier || identifier.length < 3 || identifier[0] !== 0x03) {
+    throw new Error("Unrecognized LND macaroon identifier format (expected LND v3 MacaroonId)");
+  }
+  // LND prefixes MacaroonId protobuf with 0x03 (version byte)
+  const proto = identifier.subarray(1);
+  let p = 0;
+  let totalActions = 0;
+  while (p < proto.length) {
+    const { value: tag, next } = readVarint(proto, p);
+    p = next;
+    const field = tag >>> 3;
+    const wire = tag & 0x7;
+    if (wire === 2) {
+      const { value: len, next: dStart } = readVarint(proto, p);
+      const dEnd = dStart + len;
+      if (dEnd > proto.length) throw new Error("Truncated LND MacaroonId protobuf");
+      if (field === 3) {
+        for (const action of parseOpActions(proto.subarray(dStart, dEnd))) {
+          totalActions += 1;
+          if (action !== "read") {
+            throw new Error(
+              `Refusing over-privileged LND macaroon (contains "${action}" permission); supply readonly.macaroon only`,
+            );
+          }
+        }
+      }
+      p = dEnd;
+    } else if (wire === 0) {
+      p = readVarint(proto, p).next;
+    } else {
+      throw new Error("Unsupported wire type in LND MacaroonId");
+    }
+  }
+  if (totalActions === 0) {
+    throw new Error("LND macaroon declares no read permissions; supply readonly.macaroon");
+  }
 }
 
 async function withRetry<T>(fn: () => Promise<T>, sleep: (ms: number) => Promise<void>): Promise<T> {
@@ -70,8 +179,14 @@ async function withRetry<T>(fn: () => Promise<T>, sleep: (ms: number) => Promise
   }
 }
 
-export function parseSats(value: string | number | bigint | null | undefined): bigint {
-  if (value === null || value === undefined || value === "") return 0n;
+export function parseSats(
+  value: string | number | bigint | null | undefined,
+  required = false,
+): bigint {
+  if (value === null || value === undefined || value === "") {
+    if (required) throw new Error("Missing required satoshi balance");
+    return 0n;
+  }
   if (typeof value === "bigint") return value;
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new Error("Invalid satoshi number");
@@ -130,18 +245,20 @@ export async function nodesInventory(
     const channels = `${active} active / ${totalChans} total`;
     const peers = String(info.num_peers ?? 0);
 
-    const onchainConfirmedSats = parseSats(walletBal?.confirmed_balance);
+    const onchainConfirmedSats = parseSats(walletBal?.confirmed_balance, true);
     const onchainUnconfirmedSats = parseSats(walletBal?.unconfirmed_balance);
-    const lightningLocalSats =
-      parseSats(chanBal?.local_balance?.sat) +
+    const lightningLocalSats = parseSats(chanBal?.local_balance?.sat, true);
+    const pendingLocalSats =
       parseSats(chanBal?.pending_open_local_balance?.sat) +
       parseSats(chanBal?.unsettled_local_balance?.sat);
-    const lightningRemoteSats = parseSats(chanBal?.remote_balance?.sat);
-    const totalSatsVal = onchainConfirmedSats + onchainUnconfirmedSats + lightningLocalSats;
+    const lightningRemoteSats = parseSats(chanBal?.remote_balance?.sat, true);
+    const totalSatsVal =
+      onchainConfirmedSats + onchainUnconfirmedSats + lightningLocalSats + pendingLocalSats;
 
     const totalBtc = formatBtcFromSats(totalSatsVal);
     const totalSats = formatSats(totalSatsVal);
     const lightningLocal = formatSats(lightningLocalSats);
+    const pendingLocal = formatSats(pendingLocalSats);
     const lightningRemote = formatSats(lightningRemoteSats);
     const onchainConfirmed = formatSats(onchainConfirmedSats);
     const onchainUnconfirmed = formatSats(onchainUnconfirmedSats);
@@ -159,6 +276,7 @@ export async function nodesInventory(
       totalBtc,
       totalSats,
       lightningLocal,
+      pendingLocal,
       lightningRemote,
       onchainConfirmed,
       onchainUnconfirmed,
